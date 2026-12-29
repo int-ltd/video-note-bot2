@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video Note → Telegram</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.5 system-ui, sans-serif; display: grid; place-items: center; min-height: 100vh; padding: 24px; }
+  main { width: 100%; max-width: 460px; }
+  h1 { font-size: 1.35rem; margin: 0 0 4px; }
+  .sub { margin: 0 0 20px; opacity: .7; font-size: .9rem; }
+  .drop { border: 2px dashed currentColor; border-radius: 12px; padding: 36px 20px; text-align: center; opacity: .85; }
+  .drop.over { opacity: 1; border-style: solid; }
+  button { font: inherit; padding: 10px 16px; border-radius: 8px; border: 1px solid currentColor; background: transparent; color: inherit; cursor: pointer; }
+  button.primary { background: #2ea6ff; border-color: #2ea6ff; color: #fff; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  #pick { padding: 4px 10px; }
+  video { width: 100%; border-radius: 12px; background: #000; aspect-ratio: 1; object-fit: contain; }
+  .meta { font-size: .82rem; opacity: .65; margin: 8px 0 16px; word-break: break-all; }
+  label { display: block; font-size: .85rem; margin-bottom: 12px; }
+  input[type=range] { width: 100%; margin-top: 4px; }
+  .row { display: flex; gap: 10px; margin-top: 16px; }
+  progress { width: 100%; margin-top: 14px; }
+  #status { font-size: .88rem; margin: 12px 0 0; min-height: 1.4em; }
+  #status.good { color: #1a9c4b; }
+  #status.bad { color: #d64545; }
+  .key { margin-top: 22px; font-size: .8rem; opacity: .8; }
+  .key input { width: 100%; font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid currentColor; background: transparent; color: inherit; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Video Note → Telegram</h1>
+  <p class="sub">Drop a short clip. It's cropped square and sent to your bot as a round video note.</p>
+
+  <div id="drop" class="drop">
+    <p>Drop a video here, or <button id="pick" type="button">choose a file</button></p>
+    <input id="file" type="file" accept="video/*" hidden>
+  </div>
+
+  <section id="editor" hidden>
+    <video id="preview" playsinline muted></video>
+    <div class="meta" id="meta"></div>
+    <label>Start — <output id="startOut">0.0s</output>
+      <input id="start" type="range" min="0" max="60" step="0.1" value="0">
+    </label>
+    <label>End — <output id="endOut">0.0s</output>
+      <input id="end" type="range" min="0" max="60" step="0.1" value="60">
+    </label>
+    <div class="row">
+      <button id="send" class="primary" type="button">Send to Telegram</button>
+      <button id="reset" type="button">Pick another</button>
+    </div>
+    <progress id="prog" max="100" value="0" hidden></progress>
+    <p id="status" role="status"></p>
+  </section>
+
+  <div class="key">
+    <label>Access key (only if you set UPLOAD_KEY)
+      <input id="key" type="password" autocomplete="off" placeholder="leave empty if none">
+    </label>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const drop = $('drop'), fileInput = $('file'), pick = $('pick');
+const editor = $('editor'), preview = $('preview'), meta = $('meta');
+const startR = $('start'), endR = $('end'), startOut = $('startOut'), endOut = $('endOut');
+const sendBtn = $('send'), resetBtn = $('reset'), prog = $('prog'), statusEl = $('status');
+const keyInput = $('key');
+
+const MAX_SECONDS = 60;
+let file = null, url = null, duration = 0;
+
+keyInput.value = localStorage.getItem('uploadKey') || '';
+keyInput.addEventListener('change', () => localStorage.setItem('uploadKey', keyInput.value.trim()));
+
+const fmt = (n) => n.toFixed(1) + 's';
+const mb = (n) => (n / 1048576).toFixed(1) + ' MB';
+const setStatus = (msg, kind = '') => { statusEl.textContent = msg; statusEl.className = kind; };
+
+function loadFile(f) {
+  if (!f) return;
+  if (!f.type.startsWith('video/')) { setStatus('That is not a video file.', 'bad'); return; }
+  file = f;
+  if (url) URL.revokeObjectURL(url);
+  url = URL.createObjectURL(f);
+  preview.src = url;
+  drop.hidden = true;
+  editor.hidden = false;
+  prog.hidden = true;
+  setStatus('');
+}
+
+preview.addEventListener('loadedmetadata', () => {
+  const real = Number.isFinite(preview.duration) ? preview.duration : MAX_SECONDS;
+  duration = Math.min(real, MAX_SECONDS);
+  startR.max = duration; endR.max = duration;
+  startR.value = 0; endR.value = duration;
+  startOut.textContent = fmt(0); endOut.textContent = fmt(duration);
+  meta.textContent = `${file.name} · ${mb(file.size)} · ${fmt(real)}`;
+});
+
+startR.addEventListener('input', () => {
+  if (+startR.value > +endR.value - 0.5) startR.value = Math.max(0, +endR.value - 0.5);
+  startOut.textContent = fmt(+startR.value);
+  preview.currentTime = +startR.value;
+});
+
+endR.addEventListener('input', () => {
+  if (+endR.value < +startR.value + 0.5) endR.value = Math.min(duration, +startR.value + 0.5);
+  endOut.textContent = fmt(+endR.value);
+});
+
+preview.addEventListener('timeupdate', () => {
+  if (preview.currentTime >= +endR.value) { preview.pause(); preview.currentTime = +startR.value; }
+});
+
+pick.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', () => loadFile(fileInput.files[0]));
+
+['dragenter', 'dragover'].forEach((ev) =>
+  drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach((ev) =>
+  drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', (e) => loadFile(e.dataTransfer.files[0]));
+
+sendBtn.addEventListener('click', () => {
+  if (!file) return;
+  const start = +startR.value;
+  const dur = Math.max(0.5, +endR.value - start);
+
+  const fd = new FormData();
+  fd.append('video', file, file.name);
+  fd.append('start', String(start));
+  fd.append('duration', String(dur));
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/upload');
+  if (keyInput.value.trim()) xhr.setRequestHeader('x-upload-key', keyInput.value.trim());
+
+  prog.hidden = false; prog.value = 0;
+  sendBtn.disabled = true;
+  setStatus('Uploading and converting…');
+
+  xhr.upload.onprogress = (e) => { if (e.lengthComputable) prog.value = (e.loaded / e.total) * 100; };
+
+  xhr.onload = () => {
+    sendBtn.disabled = false;
+    let data = {};
+    try { data = JSON.parse(xhr.responseText); } catch {}
+    if (xhr.status >= 200 && xhr.status < 300) {
+      prog.value = 100;
+      setStatus(`Sent ✓ ${data.sizeMB} MB, ${data.duration}s. Open your bot chat to see it.`, 'good');
+    } else {
+      setStatus(data.error || `Failed (${xhr.status})`, 'bad');
+    }
+  };
+  xhr.onerror = () => { sendBtn.disabled = false; setStatus('Network error.', 'bad'); };
+  xhr.send(fd);
+});
+
+resetBtn.addEventListener('click', () => {
+  preview.pause();
+  preview.removeAttribute('src');
+  if (url) { URL.revokeObjectURL(url); url = null; }
+  file = null;
+  fileInput.value = '';
+  editor.hidden = true;
+  drop.hidden = false;
+  setStatus('');
+});
+</script>
+</body>
+</html>
