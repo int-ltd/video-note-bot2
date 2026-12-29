@@ -7,15 +7,16 @@ import os from 'node:os';
 import path from 'node:path';
 
 const PORT = Number(process.env.PORT || 3000);
-const BOT_TOKEN = process.env.BOT_TOKEN;
-const CHAT_ID = process.env.CHAT_ID;
-const UPLOAD_KEY = process.env.UPLOAD_KEY || '';
-const MAX_INPUT_MB = Number(process.env.MAX_INPUT_MB || 200);
+const BOT_TOKEN = (process.env.BOT_TOKEN || '').trim();
+const CHAT_ID = (process.env.CHAT_ID || '').trim();
+const UPLOAD_KEY = (process.env.UPLOAD_KEY || '').trim();
+const MAX_INPUT_MB = Number(process.env.MAX_INPUT_MB || 100);
 const MAX_NOTE_MB = Number(process.env.MAX_NOTE_MB || 12);
-const MAX_SECONDS = Number(process.env.MAX_SECONDS || 60);
+const MAX_SECONDS = Math.min(Number(process.env.MAX_SECONDS || 60), 60);
+const API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 
 if (!BOT_TOKEN || !CHAT_ID) {
-  console.error('Missing BOT_TOKEN or CHAT_ID');
+  console.error('Missing BOT_TOKEN or CHAT_ID — set them in Render → Environment');
   process.exit(1);
 }
 
@@ -78,21 +79,33 @@ async function encodeNote(input, output, { start, duration, size }) {
   await run('ffmpeg', args);
 }
 
+// Generic Telegram call with a 429 retry.
+async function tg(method, body) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await fetch(`${API}/${method}`, { method: 'POST', body });
+    const data = await res.json().catch(() => ({ ok: false, description: `HTTP ${res.status}` }));
+    if (data.ok) return data.result;
+    const wait = data?.parameters?.retry_after;
+    if (res.status === 429 && wait) {
+      await new Promise((r) => setTimeout(r, (wait + 1) * 1000));
+      continue;
+    }
+    throw new Error(`Telegram ${method}: ${data.description || res.status}`);
+  }
+  throw new Error(`Telegram ${method}: rate limited`);
+}
+
 async function sendVideoNote(filePath, duration, size) {
   const buf = await fs.readFile(filePath);
   const form = new FormData();
   form.append('chat_id', CHAT_ID);
   form.append('duration', String(Math.max(1, Math.round(duration))));
   form.append('length', String(size));
-  form.append('video', new Blob([buf], { type: 'video/mp4' }), 'note.mp4');
+  // NOTE: the field MUST be named video_note — "video" is for sendVideo.
+  form.append('video_note', new Blob([buf], { type: 'video/mp4' }), 'note.mp4');
 
-  const res = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendVideoNote`, {
-    method: 'POST',
-    body: form,
-  });
-  const data = await res.json();
-  if (!data.ok) throw new Error(`Telegram: ${data.description || res.status}`);
-  return data.result;
+  console.log('[sendVideoNote] fields:', [...form.keys()].join(','), '| bytes:', buf.length);
+  return tg('sendVideoNote', form);
 }
 
 function checkKey(req) {
@@ -112,12 +125,57 @@ function allow(ip, limit = 20, windowMs = 10 * 60 * 1000) {
   return true;
 }
 
+// ---- health: proves ffmpeg, token and chat id all work ----
 app.get('/api/health', async (req, res) => {
+  const out = { ok: false, ffmpeg: false, token: false, chat: false, bot: null, chatTitle: null, errors: [] };
+
   try {
     await run('ffmpeg', ['-version']);
-    res.json({ ok: true, ffmpeg: true });
-  } catch {
-    res.status(500).json({ ok: false, ffmpeg: false });
+    out.ffmpeg = true;
+  } catch (e) {
+    out.errors.push(`ffmpeg: ${e.message}`);
+  }
+
+  try {
+    const me = await (await fetch(`${API}/getMe`)).json();
+    out.token = !!me.ok;
+    out.bot = me.ok ? me.result.username : null;
+    if (!me.ok) out.errors.push(`token: ${me.description}`);
+  } catch (e) {
+    out.errors.push(`token: ${e.message}`);
+  }
+
+  try {
+    const ch = await (await fetch(`${API}/getChat?chat_id=${encodeURIComponent(CHAT_ID)}`)).json();
+    out.chat = !!ch.ok;
+    out.chatTitle = ch.ok ? (ch.result.title || ch.result.username || ch.result.first_name) : null;
+    if (!ch.ok) out.errors.push(`chat: ${ch.description}`);
+  } catch (e) {
+    out.errors.push(`chat: ${e.message}`);
+  }
+
+  out.ok = out.ffmpeg && out.token && out.chat;
+  res.status(out.ok ? 200 : 500).json(out);
+});
+
+// ---- test note: generated 2s square clip, no upload involved ----
+app.post('/api/test-note', async (req, res) => {
+  if (!checkKey(req)) return res.status(401).json({ error: 'Bad or missing access key.' });
+  const out = path.join(os.tmpdir(), `test-${randomUUID()}.mp4`);
+  try {
+    await run('ffmpeg', [
+      '-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'lavfi', '-i', 'testsrc=size=240x240:rate=30:duration=2',
+      '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'veryfast',
+      '-crf', '28', '-movflags', '+faststart', out,
+    ]);
+    const msg = await sendVideoNote(out, 2, 240);
+    res.json({ ok: true, messageId: msg.message_id });
+  } catch (e) {
+    console.error('[test-note]', e);
+    res.status(500).json({ error: e.message });
+  } finally {
+    await fs.rm(out, { force: true }).catch(() => {});
   }
 });
 
@@ -155,6 +213,7 @@ app.post('/api/upload', upload.single('video'), async (req, res) => {
       });
     }
 
+    console.log(`[upload] encoding done: ${size}px, ${duration.toFixed(1)}s, ${(stat.size / 1048576).toFixed(2)} MB`);
     const msg = await sendVideoNote(out, duration, size);
     res.json({
       ok: true,
@@ -163,7 +222,7 @@ app.post('/api/upload', upload.single('video'), async (req, res) => {
       messageId: msg.message_id,
     });
   } catch (err) {
-    console.error(err);
+    console.error('[upload] failed:', err);
     res.status(500).json({ error: err.message || 'Server error' });
   } finally {
     busy = false;
@@ -179,4 +238,7 @@ app.use((err, req, res, next) => {
   next(err);
 });
 
-app.listen(PORT, '0.0.0.0', () => console.log(`Listening on 0.0.0.0:${PORT}`));
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`Listening on 0.0.0.0:${PORT}`);
+  console.log(`Bot token set: ${BOT_TOKEN ? 'yes' : 'NO'} | Chat id: ${CHAT_ID || 'MISSING'} | Key: ${UPLOAD_KEY ? 'yes' : 'none'}`);
+});
